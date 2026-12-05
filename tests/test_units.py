@@ -1,6 +1,8 @@
-"""ブラウザを使わない単体テスト（設定・スプレッドシート・ChatGPT・ログ）"""
+"""ブラウザを使わない単体テスト（設定・スプレッドシート・ChatGPT・ログ・main）"""
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 import chatgpt_manager
 import config
@@ -48,9 +50,10 @@ def test_is_room_or_login_page():
 
 
 def test_post_result_is_success():
-    # 新規投稿・すでにコレ済みはシートを「済」、失敗は「不可」にする
+    # 新規投稿・すでにコレ済みはシートを「済」、投稿できない商品は「対象外」、失敗は「不可」にする
     assert PostResult.POSTED.is_success
     assert PostResult.ALREADY_COLLECTED.is_success
+    assert not PostResult.NOT_POSTABLE.is_success
     assert not PostResult.FAILED.is_success
 
 
@@ -85,6 +88,30 @@ class FakeSheetsService:
     def update(self, spreadsheetId, range, valueInputOption, body):
         self.updates.append((range, body['values']))
         return SimpleNamespace(execute=lambda: {})
+
+
+def test_connect_counts_existing_item_codes(monkeypatch):
+    # 既存の商品コード（D列）をヘッダー行を除いて取得する（同じ商品コードの重複行は1件と数える）
+    import google_sheets_utils
+
+    service = FakeSheetsService([HEADER, row('u1', '済'), row('u2', '未'), ['u3', 'shop', 'id', 'shop:other', '商品名'],
+                                 ['u4', 'shop']])
+    requested = []
+    original_get = service.get
+
+    def get(spreadsheetId, range):
+        requested.append(range)
+        return original_get(spreadsheetId, range)
+
+    monkeypatch.setattr(service, 'get', get)
+    monkeypatch.setattr(google_sheets_utils.service_account.Credentials, 'from_service_account_file',
+                        lambda path, scopes: 'creds')
+    monkeypatch.setattr(google_sheets_utils, 'build', lambda *args, **kwargs: service)
+
+    result_service, codes = google_sheets_utils.connect_to_sheets_and_get_existing_codes()
+    assert result_service is service
+    assert codes == {'shop:id', 'shop:other'}
+    assert requested == [f"{config.SHEET_NAME}!A:D"]
 
 
 def test_get_unposted_items_returns_only_mi():
@@ -254,3 +281,82 @@ def test_default_log_dir_is_app_dir():
     # 作業フォルダ（タスクスケジューラの「開始」設定）に左右されず、APP_DIR/logs に出力する
     default = logger_module.Logger.__init__.__defaults__[0]
     assert Path(default) == config.APP_DIR / 'logs'
+
+
+# ---------------------------------------------------------------------------
+# main（ブラウザ・スプレッドシート・ChatGPT・LINEはすべて偽物に置き換える）
+# ---------------------------------------------------------------------------
+
+def run_main_with_fakes(monkeypatch, post_result=PostResult.POSTED, goto_status=200):
+    """main() をブラウザ・スプレッドシート・ChatGPT・LINEの偽物で実行し、(シートの更新, LINE通知, 呼び出し記録) を返す"""
+    import asyncio
+    import main
+
+    service = FakeSheetsService([HEADER, row('https://item.rakuten.co.jp/shop/id/', '未')])
+    notices = []
+    calls = []
+
+    async def fake_goto(*args, **kwargs):
+        return SimpleNamespace(status=goto_status)
+
+    async def fake_noop(*args, **kwargs):
+        return None
+
+    fake_page = SimpleNamespace(goto=fake_goto, wait_for_load_state=fake_noop)
+
+    async def fake_create_browser_manager():
+        async def get_page():
+            return fake_page
+        return SimpleNamespace(get_page=get_page, close=fake_noop)
+
+    async def fake_login(page):
+        return True
+
+    def fake_generate(name):
+        calls.append('generate_description')
+        return '紹介文'
+
+    async def fake_post(page, description, item_code):
+        calls.append('post_item_to_room')
+        assert description == '紹介文'
+        assert item_code == 'shop:id'
+        return post_result
+
+    monkeypatch.setattr(main, 'connect_to_sheets_and_get_existing_codes', lambda: (service, set()))
+    monkeypatch.setattr(main, 'create_browser_manager', fake_create_browser_manager)
+    monkeypatch.setattr(main, 'login_to_rakuten', fake_login)
+    monkeypatch.setattr(main, 'generate_description', fake_generate)
+    monkeypatch.setattr(main, 'post_item_to_room', fake_post)
+    monkeypatch.setattr(main, 'send_line_message', notices.append)
+
+    asyncio.run(main.main())
+    return service.updates, notices, calls
+
+
+@pytest.mark.parametrize("result, status, log_text", [
+    (PostResult.POSTED, '済', '【新規投稿】'),
+    (PostResult.ALREADY_COLLECTED, '済', '【すでにコレ済み】'),
+    (PostResult.NOT_POSTABLE, '対象外', '[WARNING] 【対象外】ROOMに投稿できない商品のため、投稿対象から外します: 商品名'),
+    (PostResult.FAILED, '不可', '[WARNING] 【失敗】投稿に失敗しました: 商品名'),
+])
+def test_main_updates_sheet_by_post_result(monkeypatch, log_to_tmp, result, status, log_text):
+    updates, notices, calls = run_main_with_fakes(monkeypatch, post_result=result)
+
+    assert updates == [(f"{config.SHEET_NAME}!H2:I2", [[status, updates[0][1][0][1]]])]
+    assert calls == ['generate_description', 'post_item_to_room']
+    assert log_text in Path(log_to_tmp.log_file).read_text(encoding='utf-8')
+    # LINEにも結果を通知する
+    assert len(notices) == 1 and notices[0].startswith(f"結果: {result.value}")
+
+
+def test_main_skips_deleted_item_page(monkeypatch, log_to_tmp):
+    # 削除された商品（商品ページが404）は、ROOMを開かず・紹介文も作らずに「対象外」にする。
+    # 転送先のショップのページから別の商品を投稿してしまわないため
+    updates, notices, calls = run_main_with_fakes(monkeypatch, goto_status=404)
+
+    assert [u[1][0][0] for u in updates] == ['対象外']
+    assert calls == []
+    assert ("[WARNING] 【対象外】商品ページが見つからない（削除された商品）ため、投稿対象から外します: 商品名"
+            in Path(log_to_tmp.log_file).read_text(encoding='utf-8'))
+    assert len(notices) == 1
+    assert notices[0].startswith("結果: 投稿できない商品（商品ページが削除されています）")

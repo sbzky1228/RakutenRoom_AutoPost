@@ -4,7 +4,7 @@
 import asyncio
 import json
 from enum import Enum
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, urljoin, urlparse
 from playwright.async_api import (
     ElementHandle,
     Page,
@@ -17,20 +17,26 @@ from rakuten_login import complete_login_form, is_login_page
 ROOM_POST_URL = "https://room.rakuten.co.jp/mix?itemcode="
 # 商品ページ内のROOM投稿リンク
 ROOM_LINK_SELECTOR = 'a[href*="room.rakuten.co.jp/mix"]'
-# シェアボタンのメニュー内の要素（楽天Koboなど）
+# シェアボタンのメニュー内の要素（楽天Koboのシェアメニューには、ROOM投稿リンクは無い）
 SHARE_MENU_ITEM_SELECTOR = '.snsShare, a.item__room, [data-ratid="item_share_room"]'
- 
- 
+# ROOMに投稿できない商品の投稿画面（/mix?itemcode=...）を開くと転送される画面のパス（2026年12月に確認）
+#   /mix/out  : 「楽天市場の商品の中で投稿できない商品は以下の通りです。」の画面（楽天Kobo・一部の削除された商品）
+#   /mix/items: 商品が見つからないときの空の画面（削除された商品）
+NOT_POSTABLE_PATHS = ('/mix/out', '/mix/items')
+NOT_POSTABLE_TEXT = '投稿できない商品'
+
+
 class PostResult(Enum):
     """ROOM投稿の結果"""
     POSTED = "新規投稿"                      # 新しくROOMに投稿（コレ！）した
     ALREADY_COLLECTED = "すでにコレ済み"     # 以前にROOMへ投稿済みの商品だった
+    NOT_POSTABLE = "投稿できない商品"        # ROOMの仕様で投稿できない商品だった（楽天Kobo・削除された商品など）
     FAILED = "失敗"                          # 投稿できなかった
 
     @property
     def is_success(self) -> bool:
         """ROOMに登録されている状態になったか（新規投稿・すでにコレ済みのどちらも成功扱い）"""
-        return self is not PostResult.FAILED
+        return self in (PostResult.POSTED, PostResult.ALREADY_COLLECTED)
 
 
 async def post_item_to_room(page: Page, description: str, item_code: str = '') -> PostResult:
@@ -43,7 +49,7 @@ async def post_item_to_room(page: Page, description: str, item_code: str = '') -
         item_code: 商品コード（例: "shop:item"）。ROOM投稿リンクが見つからない場合に投稿画面のURLを組み立てるのに使う
  
     Returns:
-        PostResult: 新規投稿 / すでにコレ済み / 失敗
+        PostResult: 新規投稿 / すでにコレ済み / 投稿できない商品 / 失敗
     """
     try:
         active_page = await open_room_post_page(page, item_code)
@@ -62,11 +68,12 @@ async def post_item_to_room(page: Page, description: str, item_code: str = '') -
  
         # item-name（商品名）が表示されるまで待つ
         # この要素が表示された = ページの読み込みが完了したと判断する
-        try:
-            await active_page.wait_for_selector('div.item-name', timeout=30000)
-            print("[DEBUG] 商品名が表示されました。ページの読み込みが完了しました。")
-        except Exception:
-            print("[DEBUG] 商品名の表示確認がタイムアウトしました。処理を続行します。")
+        # ROOMに投稿できない商品の場合は「投稿できない商品」の画面に転送されるので、すぐに打ち切る
+        if await is_not_postable_page(active_page):
+            get_logger().warning(
+                f"ROOMに投稿できない商品です（楽天Kobo・削除された商品など）。URL: {active_page.url}"
+            )
+            return PostResult.NOT_POSTABLE
  
         description_selectors = [
             '#collect-content',                         # ① idで指定（最も確実）
@@ -89,7 +96,7 @@ async def post_item_to_room(page: Page, description: str, item_code: str = '') -
                 continue
  
         if not description_textarea:
-            get_logger().error("紹介文欄が見つかりませんでした。全セレクタが失敗しました。")
+            get_logger().error(f"紹介文欄が見つかりませんでした。全セレクタが失敗しました。URL: {active_page.url}")
             return PostResult.FAILED
 
         # すでにROOMに投稿（コレ！）済みの商品は、投稿画面の読み込み後に
@@ -127,7 +134,7 @@ async def post_item_to_room(page: Page, description: str, item_code: str = '') -
                 continue
  
         if not complete_button:
-            get_logger().error("完了ボタンが見つかりませんでした。全セレクタが失敗しました。")
+            get_logger().error(f"完了ボタンが見つかりませんでした。全セレクタが失敗しました。URL: {active_page.url}")
             return PostResult.FAILED
  
         try:
@@ -160,7 +167,7 @@ async def post_item_to_room(page: Page, description: str, item_code: str = '') -
             print("✓ ROOMへの投稿に成功しました")
             return PostResult.POSTED
         else:
-            get_logger().error("投稿成功の確認ができませんでした")
+            get_logger().error(f"投稿成功の確認ができませんでした。URL: {active_page.url}")
             return PostResult.FAILED
  
     except Exception as e:
@@ -175,8 +182,9 @@ async def open_room_post_page(page: Page, item_code: str = '') -> Page | None:
     次の順に試し、開けなければNoneを返す。
       ① 通常の「ROOMに投稿」ボタンをクリック
       ② 商品ページ内のROOM投稿リンク（https://room.rakuten.co.jp/mix?itemcode=...）のURLを直接開く
-         楽天Kobo（ShopID 213310）などは「ROOMに投稿」ボタンが無く、シェアボタンのメニュー内にリンクがある。
+         「ROOMに投稿」ボタンが無く、シェアボタンのメニュー内にリンクがある商品向け。
          閉じたメニュー内のリンクはクリックできないため、URLを読み取って開く
+         （楽天Koboはシェアメニューにもリンクが無い。ROOMの仕様で投稿できないため、④で「投稿できない商品」と判定される）
       ③ シェアボタンからメニューを開き、「ROOMに投稿する」をクリック
       ④ ItemCodeからROOMの投稿画面のURLを組み立てて開く
     """
@@ -376,6 +384,33 @@ async def wait_for_room_page(target_page: Page) -> Page:
     await target_page.wait_for_url('**/room.rakuten.co.jp/**', wait_until='commit', timeout=120000)
     await target_page.wait_for_load_state('domcontentloaded', timeout=120000)
     return target_page
+
+
+async def is_not_postable_page(page: Page, timeout: int = 30000) -> bool:
+    """
+    ROOMの投稿画面の商品名（div.item-name）が表示されるまで待ち、
+    代わりに「投稿できない商品」の画面が表示された場合はTrueを返す。
+    どちらも表示されないままタイムアウトした場合はFalse（従来どおり紹介文欄の検索に進む）。
+    """
+    post_form = page.locator('div.item-name').first
+    not_postable_text = page.get_by_text(NOT_POSTABLE_TEXT, exact=False).first
+    deadline = asyncio.get_running_loop().time() + timeout / 1000
+    while True:
+        # ROOMはサーバー側で転送するため、通常はURLだけで判定できる
+        if urlparse(page.url).path.rstrip('/') in NOT_POSTABLE_PATHS:
+            return True
+        try:
+            if await post_form.is_visible():
+                print("[DEBUG] 商品名が表示されました。ページの読み込みが完了しました。")
+                return False
+            if await not_postable_text.is_visible():
+                return True
+        except Exception:
+            pass  # 画面の切り替わり中は判定をやり直す
+        if asyncio.get_running_loop().time() >= deadline:
+            print("[DEBUG] 商品名の表示確認がタイムアウトしました。処理を続行します。")
+            return False
+        await asyncio.sleep(0.5)
 
 
 async def is_already_collected(page: Page, timeout: int = 5000) -> bool:

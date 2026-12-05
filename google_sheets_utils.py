@@ -38,8 +38,8 @@ def connect_to_sheets_and_get_existing_codes():
         )
         service = build('sheets', 'v4', credentials=creds)
  
-        # 既存の商品コードを取得（重複チェック用）
-        range_name = f"{SHEET_NAME}!A1"
+        # 既存の商品コードを取得（ヘッダー行を含めてA〜D列を読む。D列がItemCode）
+        range_name = f"{SHEET_NAME}!A:D"
         result = service.spreadsheets().values().get(
             spreadsheetId=SPREADSHEET_ID,
             range=range_name
