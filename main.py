@@ -83,7 +83,15 @@ async def main():
         # 商品ページを開く
         # 商品ページは広告等の読み込みが重く'load'まで60秒を超えることがあるため、
         # DOMの読み込み完了で先に進み、'load'は待てる範囲で待つ
-        await page.goto(item_url, wait_until='domcontentloaded')
+        response = await page.goto(item_url, wait_until='domcontentloaded')
+        if response is not None and response.status == 404:
+            # 削除された商品のページは404になり、ショップのトップページに転送される。
+            # 転送先のショップのページから別の商品を投稿しないよう、ROOMを開く前に打ち切る
+            logger.warning(f"【対象外】商品ページが見つからない（削除された商品）ため、投稿対象から外します: {item_name}")
+            sheets_manager.update_post_status_by_url(item_url, '対象外', posted_date)
+            notice = (f"結果: {PostResult.NOT_POSTABLE.value}（商品ページが削除されています）\n"
+                      f"商品: {item_name}\nURL: {item_url}\n残りの未投稿: {len(unposted_items) - 1}件")
+            return
         try:
             await page.wait_for_load_state('load', timeout=30000)
         except Exception:
@@ -113,6 +121,10 @@ async def main():
         if result.is_success:
             # 新規投稿・すでにコレ済みの場合はスプレッドシートのPostStatusを「済」、PostedDateを投稿日で更新する
             sheets_manager.update_post_status_by_url(item_url, '済', posted_date)
+        elif result is PostResult.NOT_POSTABLE:
+            logger.warning(f"【対象外】ROOMに投稿できない商品のため、投稿対象から外します: {item_name}")
+            # ROOMの仕様で投稿できない商品（楽天Kobo・削除された商品など）は「不可」と区別して「対象外」にする
+            sheets_manager.update_post_status_by_url(item_url, '対象外', posted_date)
         else:
             logger.warning(f"【失敗】投稿に失敗しました: {item_name}")
             # 投稿失敗の場合はスプレッドシートのPostStatusを「不可」、PostedDateを投稿日で更新する

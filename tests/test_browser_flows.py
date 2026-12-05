@@ -13,9 +13,10 @@ from playwright.async_api import async_playwright
 import browser_manager
 import rakuten_login
 from rakuten_login import complete_login_form, login_to_rakuten
-from room_posting import PostResult, is_already_collected, post_item_to_room
+from room_posting import PostResult, is_already_collected, is_not_postable_page, post_item_to_room
 from tests.fake_rakuten import (
-    COLLECT_PAGE, ITEM_CODE, ITEM_URL, KOBO_ITEM_CODE, KOBO_ITEM_URL, MY_RAKUTEN_URL,
+    COLLECT_PAGE, DELETED_ITEM_CODE, DELETED_ITEM_URL, ITEM_CODE, ITEM_URL, KOBO_ITEM_CODE, KOBO_ITEM_URL,
+    MY_RAKUTEN_URL, NOT_POSTABLE_PAGE, SHARE_MENU_ITEM_CODE, SHARE_MENU_ITEM_URL,
     FakeRakutenState, fake_rakuten_browser,
 )
 
@@ -172,39 +173,141 @@ def test_post_with_reauthentication(credentials, log_to_tmp):
     assert "パスキー認証をキャンセルし、パスワードでのログインに切り替えます" in log
 
 
-def test_post_kobo_item_via_share_menu_link(credentials):
-    # 楽天Koboは「ROOMに投稿」ボタンが無く、閉じたシェアメニュー内の「ROOMに投稿する」リンクから投稿する
+def test_post_item_via_share_menu_link(credentials):
+    # 「ROOMに投稿」ボタンが無く、閉じたシェアメニュー内の「ROOMに投稿する」リンクから投稿する
     state = FakeRakutenState(logged_in=True)
-    assert post_scenario(state, "Koboの紹介文", item_url=KOBO_ITEM_URL) is PostResult.POSTED
-    assert state.posts == ["Koboの紹介文"]
+    assert post_scenario(state, "シェアメニューの紹介文", item_url=SHARE_MENU_ITEM_URL) is PostResult.POSTED
+    assert state.posts == ["シェアメニューの紹介文"]
 
 
-def test_post_kobo_item_already_collected(credentials):
-    state = FakeRakutenState(logged_in=True, collected={KOBO_ITEM_CODE})
-    assert post_scenario(state, item_url=KOBO_ITEM_URL) is PostResult.ALREADY_COLLECTED
+def test_post_share_menu_item_already_collected(credentials):
+    state = FakeRakutenState(logged_in=True, collected={SHARE_MENU_ITEM_CODE})
+    assert post_scenario(state, item_url=SHARE_MENU_ITEM_URL) is PostResult.ALREADY_COLLECTED
     assert state.posts == []
 
 
-def test_post_kobo_item_with_reauthentication(credentials, log_to_tmp):
+def test_post_share_menu_item_with_reauthentication(credentials, log_to_tmp):
     state = FakeRakutenState(logged_in=True, require_reauth=True)
-    assert post_scenario(state, "再認証後のKobo紹介文", item_url=KOBO_ITEM_URL) is PostResult.POSTED
-    assert state.posts == ["再認証後のKobo紹介文"]
+    assert post_scenario(state, "再認証後の紹介文", item_url=SHARE_MENU_ITEM_URL) is PostResult.POSTED
+    assert state.posts == ["再認証後の紹介文"]
     assert "ROOMへの投稿前に再認証を求められたため、ログインします" in read_log(log_to_tmp)
 
 
-def test_post_kobo_item_falls_back_to_item_code(credentials):
+def test_post_falls_back_to_item_code(credentials):
     # シェアメニューにROOM投稿リンクが無くても、ItemCodeからROOMの投稿画面を開いて投稿する
-    state = FakeRakutenState(logged_in=True, kobo_room_link=False)
-    result = post_scenario(state, "ItemCodeからの紹介文", item_url=KOBO_ITEM_URL, item_code=KOBO_ITEM_CODE)
+    state = FakeRakutenState(logged_in=True, share_menu_room_link=False)
+    result = post_scenario(state, "ItemCodeからの紹介文", item_url=SHARE_MENU_ITEM_URL, item_code=SHARE_MENU_ITEM_CODE)
     assert result is PostResult.POSTED
     assert state.posts == ["ItemCodeからの紹介文"]
 
 
 def test_post_fails_without_room_link_or_item_code(credentials, log_to_tmp):
-    state = FakeRakutenState(logged_in=True, kobo_room_link=False)
-    assert post_scenario(state, item_url=KOBO_ITEM_URL) is PostResult.FAILED
+    state = FakeRakutenState(logged_in=True, share_menu_room_link=False)
+    assert post_scenario(state, item_url=SHARE_MENU_ITEM_URL) is PostResult.FAILED
     assert state.posts == []
     assert "[ERROR] ROOMの投稿画面を開けませんでした" in read_log(log_to_tmp)
+
+
+@pytest.mark.parametrize("item_url, item_code", [
+    (KOBO_ITEM_URL, KOBO_ITEM_CODE),        # 楽天Kobo: ROOMの仕様で投稿できない
+    (DELETED_ITEM_URL, DELETED_ITEM_CODE),  # 削除された商品: ROOMの /mix/items（空の画面）に転送される
+])
+def test_not_postable_item_is_detected(credentials, log_to_tmp, item_url, item_code):
+    state = FakeRakutenState(logged_in=True)
+    result = post_scenario(state, item_url=item_url, item_code=item_code)
+    assert result is PostResult.NOT_POSTABLE
+    assert not result.is_success
+    assert state.posts == []
+    log = read_log(log_to_tmp)
+    # 投稿できない商品の画面であることと、そのURLをログに残す
+    assert "[WARNING] ROOMに投稿できない商品です（楽天Kobo・削除された商品など）。URL: https://room.rakuten.co.jp/mix/" in log
+    # 紹介文欄を探して失敗扱いにしない
+    assert "紹介文欄が見つかりませんでした" not in log
+
+
+def test_not_postable_item_after_reauthentication(credentials, log_to_tmp):
+    # 再認証を求められた後に「投稿できない商品」の画面になる場合も、投稿できない商品として扱う
+    state = FakeRakutenState(logged_in=True, require_reauth=True)
+    result = post_scenario(state, item_url=KOBO_ITEM_URL, item_code=KOBO_ITEM_CODE)
+    assert result is PostResult.NOT_POSTABLE
+    assert state.posts == []
+    log = read_log(log_to_tmp)
+    assert "ROOMへの投稿前に再認証を求められたため、ログインします" in log
+    assert "ROOMに投稿できない商品です" in log
+
+
+@pytest.mark.parametrize("path", ["/mix/out", "/mix/items"])
+def test_not_postable_detection_is_quick(path):
+    # 投稿できない商品の画面は、URLだけで紹介文欄の検索（約1分）を待たずにすぐ判定する
+    # （「投稿できない商品」の文言が無い画面でも判定できることを確認する）
+    async def scenario():
+        async with fake_rakuten_browser(FakeRakutenState(logged_in=True)) as page:
+            await page.route(f"**{path}*", lambda route: route.fulfill(
+                status=200, content_type="text/html; charset=utf-8", body="<p>ROOM</p>"))
+            await page.goto(f"https://room.rakuten.co.jp{path}")
+            start = asyncio.get_running_loop().time()
+            result = await is_not_postable_page(page)
+            return result, asyncio.get_running_loop().time() - start
+
+    result, elapsed = asyncio.run(scenario())
+    assert result is True
+    assert elapsed < 3
+
+
+@pytest.mark.parametrize("content, expected", [
+    # URLが /mix/out でなくても、画面に「投稿できない商品」の文言が出ていれば判定する
+    (NOT_POSTABLE_PAGE, True),
+    # 通常の投稿画面は投稿できない商品と判定しない
+    (COLLECT_PAGE.replace("__ALREADY__", "false"), False),
+])
+def test_is_not_postable_page_by_content(content, expected):
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content(content)
+            result = await is_not_postable_page(page, timeout=3000)
+            await browser.close()
+            return result
+
+    assert asyncio.run(scenario()) is expected
+
+
+def test_is_not_postable_page_times_out_when_nothing_appears():
+    # 商品名も投稿できない商品の文言も出ない場合は、従来どおり紹介文欄の検索に進む（False）
+    async def scenario():
+        async with async_playwright() as playwright:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
+            await page.set_content("<p>読み込み中</p>")
+            result = await is_not_postable_page(page, timeout=1500)
+            await browser.close()
+            return result
+
+    assert asyncio.run(scenario()) is False
+
+
+def test_failure_log_includes_page_url(credentials, log_to_tmp, monkeypatch):
+    # 紹介文欄が見つからない場合は、その時点の画面のURLをログに残す
+    import room_posting
+    monkeypatch.setattr(room_posting, "is_not_postable_page", _never_not_postable)
+    state = FakeRakutenState(logged_in=True)
+
+    async def scenario():
+        async with fake_rakuten_browser(state) as page:
+            await page.goto(ITEM_URL, wait_until="domcontentloaded")
+            # 紹介文欄・商品名の無い画面にする
+            await page.route("**/mix/collect*", lambda route: route.fulfill(
+                status=200, content_type="text/html; charset=utf-8", body="<p>メンテナンス中</p>"))
+            return await post_item_to_room(page, "紹介文", ITEM_CODE)
+
+    assert asyncio.run(scenario()) is PostResult.FAILED
+    assert ("[ERROR] 紹介文欄が見つかりませんでした。全セレクタが失敗しました。"
+            "URL: https://room.rakuten.co.jp/mix/collect?itemcode=test-shop%3Atest-item") in read_log(log_to_tmp)
+
+
+async def _never_not_postable(page, timeout=30000):
+    return False
 
 
 @pytest.mark.parametrize("already", [True, False])
